@@ -95,3 +95,67 @@ def test_build_boost_terms_dedup_and_cap():
 
 def test_build_boost_terms_empty_inputs():
     assert g.build_boost_terms() == []
+
+
+# ── Auto-learn ────────────────────────────────────────────────────────────────
+
+class _StoreSession:
+    """Stateful fake session backing the settings table (get/add/commit)."""
+
+    def __init__(self, initial: dict | None = None):
+        self._store: dict = {}
+        for k, v in (initial or {}).items():
+            s = Setting()
+            s.key, s.value = k, v
+            self._store[k] = s
+
+    def get(self, model, key):
+        return self._store.get(key) if model is Setting else None
+
+    def add(self, obj):
+        if isinstance(obj, Setting):
+            self._store[obj.key] = obj
+
+    def commit(self):
+        pass
+
+    def glossary(self, company):
+        return g.get_company_glossary(self, company)
+
+
+def test_autolearn_requires_recurrence_before_promotion():
+    sess = _StoreSession()
+    # First sighting — not promoted yet, just tallied.
+    promoted = g.learn_company_terms(sess, "Acme", ["Hilti", "Festool"])
+    assert promoted == []
+    assert g.get_company_glossary(sess, "Acme") == []
+    # Second sighting — now promoted.
+    promoted = g.learn_company_terms(sess, "Acme", ["Hilti"])
+    assert "Hilti" in promoted
+    assert "Hilti" in g.get_company_glossary(sess, "Acme")
+    assert "Festool" not in g.get_company_glossary(sess, "Acme")  # only seen once
+
+
+def test_autolearn_excludes_names_even_when_recurring():
+    sess = _StoreSession()
+    for _ in range(3):
+        g.learn_company_terms(sess, "Acme", ["Samir", "Herr Brüster"],
+                              exclude_names=["Samir Kallenborn", "Brüster"])
+    assert g.get_company_glossary(sess, "Acme") == []
+
+
+def test_autolearn_excludes_numbers_prices_dates():
+    sess = _StoreSession()
+    for _ in range(3):
+        g.learn_company_terms(sess, "Acme", ["£130.78", "45%", "12345", "19th"])
+    assert g.get_company_glossary(sess, "Acme") == []
+
+
+def test_autolearn_skips_terms_already_in_seed():
+    sess = _StoreSession({g.GLOSSARY_SETTING_KEY: json.dumps({"Acme": ["Hilti"]})})
+    # 'Hilti' is already live — stays once, not duplicated; new term needs recurrence.
+    g.learn_company_terms(sess, "Acme", ["Hilti", "Festool"])
+    g.learn_company_terms(sess, "Acme", ["Festool"])
+    gloss = g.get_company_glossary(sess, "Acme")
+    assert gloss.count("Hilti") == 1
+    assert "Festool" in gloss

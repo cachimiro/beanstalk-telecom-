@@ -999,7 +999,8 @@ Return ONLY valid JSON in this exact format:
 
 Rules:
 - common_phrases: up to 15 short phrases (2-8 words) this agent uses. Include greetings, sign-offs, filler phrases, and characteristic expressions. Preserve the original language.
-- vocabulary: up to 30 individual words or short terms (1-3 words) specific to this agent's domain or industry. Include names, technical terms, product names. Preserve original language.
+- vocabulary: up to 20 STABLE domain terms (1-3 words) — manufacturer names, brand names, product lines, and technical/industry terminology that would recur across many calls in this industry. Preserve original language.
+  STRICTLY EXCLUDE: people's names (first or last), customer/company names, place names, numbers, prices, percentages, dates, order/part codes, email addresses, and generic everyday words. When in doubt, leave it out.
 - speaking_style: one sentence (max 20 words) describing tone, formality, sentence length, and any notable patterns.
 - If the agent's utterances are too short or generic to extract meaningful patterns, return empty lists and an empty string.
 - Do NOT include the customer's words.
@@ -1067,17 +1068,34 @@ def update_speech_profile(
 
     # Rolling merge — union of existing + new, capped, oldest dropped first
     existing_phrases = list(profile.common_phrases or [])
-    existing_vocab = list(profile.vocabulary or [])
     existing_langs = list(profile.typical_languages or [])
 
     merged_phrases = list(dict.fromkeys(new_phrases + existing_phrases))[:30]
-    merged_vocab = list(dict.fromkeys(new_vocab + existing_vocab))[:50]
 
     if language_code and language_code not in existing_langs:
         existing_langs = ([language_code] + existing_langs)[:5]
 
     profile.common_phrases = merged_phrases
-    profile.vocabulary = merged_vocab
+    # Per-agent vocabulary is deliberately NOT stored anymore — it accumulated
+    # names from past calls and contaminated transcriptions. Domain terms now
+    # feed the curated/auto-learned per-COMPANY glossary instead (below).
+    profile.vocabulary = []
+
+    # ── Safe auto-learn: route domain terms to the company glossary ───────────
+    # Only recurring, non-name terms are promoted (see glossary.learn_company_terms).
+    try:
+        from api.models.user import User
+        from api.services.glossary import learn_company_terms
+        _agent = session.get(User, user_id)
+        if _agent and _agent.company:
+            learn_company_terms(
+                session,
+                company=_agent.company,
+                candidate_terms=new_vocab,
+                exclude_names=[_agent.full_name or ""],
+            )
+    except Exception as exc:  # never let learning break profile/job flow
+        logger.warning("Glossary auto-learn skipped for user %s: %s", user_id, exc)
 
     # Only update speaking_style when the new description is meaningfully different.
     # This prevents a single atypical call from corrupting a stable style description.
