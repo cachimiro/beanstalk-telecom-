@@ -46,6 +46,7 @@ class RecordingJob(Base):
     speaker_confidence_score: Mapped[float | None] = mapped_column(nullable=True)
     speaker_classification_reason: Mapped[str | None] = mapped_column(String, nullable=True)
     detected_language: Mapped[str | None] = mapped_column(String, nullable=True)
+    language_code: Mapped[str | None] = mapped_column(String(10), nullable=True)
 
     # Error tracking
     error_message: Mapped[str | None] = mapped_column(String, nullable=True)

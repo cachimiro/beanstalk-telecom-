@@ -34,22 +34,33 @@ class Settings(BaseSettings):
     # AssemblyAI — env file uses 'assemblyapi', normalised here
     ASSEMBLYAI_API_KEY: str = ""
     assemblyapi: str = ""  # alias from .env file
-    ASSEMBLYAI_MODEL: str = "best"
+    # Comma-separated model priority list. First model is attempted first;
+    # subsequent models are fallbacks (e.g. universal-2 covers languages
+    # not supported by universal-3-pro).
+    ASSEMBLYAI_MODELS: str = "universal-3-pro,universal-2"
     ASSEMBLYAI_SPEAKER_DIARIZATION: bool = True
     ASSEMBLYAI_WEBHOOK_SECRET: str = ""
-    ASSEMBLYAI_SPEAKERS_EXPECTED: int = 2  # set to 0 to let AssemblyAI auto-detect
+    ASSEMBLYAI_SPEAKERS_EXPECTED: int = 2  # Always 2 speakers on phone calls
 
     # OpenAI
     OPENAI_API_KEY: str = ""
-    OPENAI_SUMMARY_MODEL: str = "gpt-5.2"
+    OPENAI_SUMMARY_MODEL: str = "gpt-5.5"
     OPENAI_FALLBACK_MODELS: str = "gpt-5,gpt-5-mini,gpt-4o"
     # Speaker re-classification model — leave blank to use OPENAI_SUMMARY_MODEL
     OPENAI_SPEAKER_MODEL: str = ""
-    SPEAKER_CONFIDENCE_THRESHOLD: float = 0.75
 
-    # Email (Gmail SMTP)
+    # Fallback transcription model when AssemblyAI returns empty — leave blank to disable fallback
+    OPENAI_AUDIO_MODEL: str = "gpt-4o-audio-preview"
+    SPEAKER_CONFIDENCE_THRESHOLD: float = 0.60
+
+    # Anthropic (Claude) - AI fallback provider
+    ANTHROPIC_API_KEY: str = ""
+    ANTHROPIC_MODEL: str = "claude-sonnet-4-6"
+
+    # Email
     GMAIL_ADDRESS: str = ""
-    GMAIL_APP_PASSWORD: str = ""
+    GMAIL_APP_PASSWORD: str = ""  # kept for when DO unblocks SMTP
+    SENDGRID_API_KEY: str = ""
     EMAIL_FROM_NAME: str = "3CX Transcriptions"
     REPLY_TO_EMAIL: str = ""
     ADMIN_EMAIL: str = ""
@@ -59,11 +70,19 @@ class Settings(BaseSettings):
     DELETE_TEMP_FILES: bool = True
     STORE_TRANSCRIPTS: bool = False
     DEBUG_MODE: bool = False
+    # Set to True to re-enable LLM-based chat-bubble formatting for the transcript email.
+    # Disabled by default — the deterministic plain fallback is used instead to avoid rewrites.
+    TRANSCRIPT_HTML_USE_LLM: bool = False
 
     @property
     def effective_assemblyai_key(self) -> str:
         """Normalise assemblyapi → ASSEMBLYAI_API_KEY."""
         return self.ASSEMBLYAI_API_KEY or self.assemblyapi
+
+    @property
+    def assemblyai_models_list(self) -> List[str]:
+        """Ordered list of AssemblyAI models to attempt (primary first, then fallbacks)."""
+        return [m.strip() for m in self.ASSEMBLYAI_MODELS.split(",") if m.strip()]
 
     @property
     def openai_fallback_list(self) -> List[str]:

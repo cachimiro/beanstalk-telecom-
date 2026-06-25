@@ -104,6 +104,7 @@ async def gcs_webhook(
         return {"status": "ignored", "reason": "unmatched"}
 
     # ── Deduplicate ───────────────────────────────────────────────────────────
+    # Exact triplet check — catches Pub/Sub re-delivering the same event.
     existing = await db.execute(
         select(RecordingJob).where(
             RecordingJob.gcs_bucket == bucket,
@@ -113,6 +114,19 @@ async def gcs_webhook(
     )
     if existing.scalar_one_or_none():
         logger.info("Duplicate GCS event ignored: %s", object_name)
+        return {"status": "ignored", "reason": "duplicate"}
+
+    # Object-name check — catches cases where the scan/reprocess script already
+    # queued this file with a synthetic generation. Prevents a double email if
+    # Pub/Sub recovers and delivers the real notification after the scan ran.
+    existing_by_name = await db.execute(
+        select(RecordingJob).where(
+            RecordingJob.gcs_object_name == object_name,
+            RecordingJob.status.notin_(["failed", "email_failed"]),
+        )
+    )
+    if existing_by_name.scalar_one_or_none():
+        logger.info("Object already has active job, ignoring Pub/Sub delivery: %s", object_name)
         return {"status": "ignored", "reason": "duplicate"}
 
     # ── Create job (only for matched users) ───────────────────────────────────

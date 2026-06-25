@@ -1,16 +1,17 @@
 """Admin users CRUD API."""
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Optional, List
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_
 
 from api.auth import get_current_admin
 from api.db.base import get_db
 from api.models.user import User
+from api.models.user_speech_profile import UserSpeechProfile
 from api.services.email import send_test_email
 
 router = APIRouter(dependencies=[Depends(get_current_admin)])
@@ -20,6 +21,7 @@ class UserCreate(BaseModel):
     full_name: str
     email: str
     extension: str
+    company: str = ""
     active: bool = True
 
 
@@ -27,7 +29,13 @@ class UserUpdate(BaseModel):
     full_name: Optional[str] = None
     email: Optional[str] = None
     extension: Optional[str] = None
+    company: Optional[str] = None
     active: Optional[bool] = None
+
+
+class SpeechProfileUpdate(BaseModel):
+    common_phrases: Optional[List[str]] = None
+    vocabulary: Optional[List[str]] = None
 
 
 class UserOut(BaseModel):
@@ -35,6 +43,7 @@ class UserOut(BaseModel):
     full_name: str
     email: str
     extension: str
+    company: str
     active: bool
     created_at: datetime
     updated_at: datetime
@@ -48,6 +57,7 @@ def _user_out(u: User) -> dict:
         "full_name": u.full_name,
         "email": u.email,
         "extension": u.extension,
+        "company": u.company or "",
         "active": u.active,
         "created_at": u.created_at.isoformat(),
         "updated_at": u.updated_at.isoformat(),
@@ -107,6 +117,7 @@ async def create_user(body: UserCreate, db: AsyncSession = Depends(get_db)):
         full_name=body.full_name,
         email=body.email,
         extension=body.extension,
+        company=body.company,
         active=body.active,
     )
     db.add(user)
@@ -154,6 +165,8 @@ async def update_user(user_id: str, body: UserUpdate, db: AsyncSession = Depends
         user.email = body.email
     if body.extension is not None:
         user.extension = body.extension
+    if body.company is not None:
+        user.company = body.company
     if body.active is not None:
         user.active = body.active
     user.updated_at = datetime.utcnow()
@@ -208,3 +221,84 @@ async def test_email(user_id: str, db: AsyncSession = Depends(get_db)):
         return {"status": "sent", "message_id": message_id, "recipient": user.email}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Email delivery failed: {exc}")
+
+
+# ── Speech Profile endpoints ──────────────────────────────────────────────────
+
+def _profile_out(profile: UserSpeechProfile | None) -> dict:
+    if not profile:
+        return {
+            "common_phrases": [],
+            "vocabulary": [],
+            "speaking_style": "",
+            "typical_languages": [],
+            "call_count": 0,
+            "updated_at": None,
+        }
+    return {
+        "common_phrases": profile.common_phrases or [],
+        "vocabulary": profile.vocabulary or [],
+        "speaking_style": profile.speaking_style or "",
+        "typical_languages": profile.typical_languages or [],
+        "call_count": profile.call_count or 0,
+        "updated_at": profile.updated_at.isoformat() if profile.updated_at else None,
+    }
+
+
+@router.get("/{user_id}/speech-profile")
+async def get_speech_profile(user_id: str, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(User).where(User.id == uuid.UUID(user_id)))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    profile_result = await db.execute(
+        select(UserSpeechProfile).where(UserSpeechProfile.user_id == uuid.UUID(user_id))
+    )
+    profile = profile_result.scalar_one_or_none()
+    return _profile_out(profile)
+
+
+@router.patch("/{user_id}/speech-profile")
+async def update_speech_profile_endpoint(
+    user_id: str, body: SpeechProfileUpdate, db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(select(User).where(User.id == uuid.UUID(user_id)))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    profile_result = await db.execute(
+        select(UserSpeechProfile).where(UserSpeechProfile.user_id == uuid.UUID(user_id))
+    )
+    profile = profile_result.scalar_one_or_none()
+
+    if not profile:
+        profile = UserSpeechProfile(user_id=uuid.UUID(user_id))
+        db.add(profile)
+
+    if body.common_phrases is not None:
+        profile.common_phrases = body.common_phrases[:30]
+    if body.vocabulary is not None:
+        profile.vocabulary = body.vocabulary[:50]
+    profile.updated_at = datetime.utcnow()
+
+    await db.commit()
+    await db.refresh(profile)
+    return _profile_out(profile)
+
+
+@router.delete("/{user_id}/speech-profile", status_code=status.HTTP_204_NO_CONTENT)
+async def reset_speech_profile(user_id: str, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(User).where(User.id == uuid.UUID(user_id)))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    profile_result = await db.execute(
+        select(UserSpeechProfile).where(UserSpeechProfile.user_id == uuid.UUID(user_id))
+    )
+    profile = profile_result.scalar_one_or_none()
+    if profile:
+        await db.delete(profile)
+        await db.commit()

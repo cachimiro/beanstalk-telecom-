@@ -1,4 +1,7 @@
-"""Gmail SMTP email service.
+"""Email service via SendGrid Web API.
+
+Replaces smtplib (blocked on DigitalOcean) with HTTPS calls to
+https://api.sendgrid.com/v3/mail/send (port 443).
 
 Two main emails per call:
   send_summary_email()    — Email 1: HTML call summary
@@ -6,86 +9,221 @@ Two main emails per call:
 
 Plus admin alert helpers.
 
-Note: _send() and _send_plain() are synchronous (smtplib).
+Note: _send() and _send_plain() are synchronous (httpx).
       The async admin alert helpers run them in a thread executor
       so they don't block the FastAPI event loop.
 """
 import asyncio
 import logging
-import smtplib
 import uuid
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from typing import Optional
+
+import httpx
 
 from api.config import settings
 from api.services.parser import ParsedRecording
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+import time as _time
+
 
 logger = logging.getLogger(__name__)
 
-SMTP_HOST = "smtp.gmail.com"
-SMTP_PORT = 587
+SENDGRID_API_URL = "https://api.sendgrid.com/v3/mail/send"
 
 
-def _send(to: str, subject: str, html_body: str, text_fallback: str = "") -> str:
-    """Send via Gmail SMTP. Returns a synthetic message ID for logging."""
-    from_header = f"{settings.EMAIL_FROM_NAME} <{settings.GMAIL_ADDRESS}>"
+def _sendgrid_headers() -> dict:
+    return {
+        "Authorization": f"Bearer {settings.SENDGRID_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
+class _SendGridAuthError(Exception):
+    """401/403 from SendGrid — bad API key, non-retryable."""
+
+
+class _SendGridRecipientError(Exception):
+    """Permanent recipient rejection — maps to SMTPRecipientsRefused behaviour."""
+
+
+def _raise_for_sendgrid_status(resp: httpx.Response, to: str) -> None:
+    """Raise typed exceptions matching the worker's existing error handling."""
+    if resp.status_code == 202:
+        return  # success
+
+    body = resp.text
+    code = resp.status_code
+
+    if code in (401, 403):
+        logger.error("SendGrid auth error %s: %s", code, body)
+        raise _SendGridAuthError(f"SendGrid auth failed ({code}): {body}")
+
+    if code == 400:
+        # Treat invalid recipient as permanent failure
+        if "invalid" in body.lower() or "does not exist" in body.lower():
+            logger.error("SendGrid permanent recipient rejection for %s: %s", to, body)
+            raise _SendGridRecipientError(f"Recipient rejected by SendGrid: {to} — {body}")
+        logger.error("SendGrid 400 error sending to %s: %s", to, body)
+        raise Exception(f"SendGrid 400: {body}")
+
+    if code == 429:
+        logger.warning("SendGrid rate limit hit sending to %s", to)
+        raise Exception(f"SendGrid rate limited (429): {body}")
+
+    # 5xx and anything else — retryable
+    logger.error("SendGrid error %s sending to %s: %s", code, to, body)
+    raise Exception(f"SendGrid error {code}: {body}")
+
+
+
+# -- Rate-limited admin notification for provider failover ----------------
+_last_failover_alert = {}
+
+
+def _notify_admin_failover(failed_provider: str, fallback_provider: str, error_details: str) -> None:
+    """Send admin alert when email provider fails over. Max 1 alert per hour per type."""
+    if not settings.ADMIN_EMAIL:
+        return
+
+    key = f"{failed_provider}->{fallback_provider}"
+    now = _time.time()
+    last = _last_failover_alert.get(key, 0)
+    if now - last < 3600:
+        return
+    _last_failover_alert[key] = now
+
+    subject = f"[3CX Alert] Email failover: {failed_provider} -> {fallback_provider}"
+    body = (
+        f"The primary email provider ({failed_provider}) failed.\n"
+        f"Emails are now being sent via {fallback_provider}.\n\n"
+        f"Error: {error_details}\n\n"
+        f"Action required: Check {failed_provider} API key and service status.\n"
+        f"The system continues to work - no emails are lost."
+    )
+
+    try:
+        _send_smtp_internal(settings.ADMIN_EMAIL, subject, "", body)
+    except Exception as exc:
+        logger.error("Failed to send failover admin alert: %s", exc)
+
+
+def _send_smtp_internal(to: str, subject: str, html_body: str, text_fallback: str = "") -> str:
+    """Send email via Gmail SMTP (port 587). Fallback when SendGrid fails."""
+    gmail_addr = settings.GMAIL_ADDRESS
+    gmail_pass = settings.GMAIL_APP_PASSWORD
+
+    if not gmail_addr or not gmail_pass:
+        raise RuntimeError("Gmail SMTP not configured (GMAIL_ADDRESS / GMAIL_APP_PASSWORD)")
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
-    msg["From"] = from_header
+    msg["From"] = f"{settings.EMAIL_FROM_NAME} <{gmail_addr}>"
     msg["To"] = to
-    if settings.REPLY_TO_EMAIL:
-        msg["Reply-To"] = settings.REPLY_TO_EMAIL
 
     if text_fallback:
         msg.attach(MIMEText(text_fallback, "plain"))
-    msg.attach(MIMEText(html_body, "html"))
+    if html_body:
+        msg.attach(MIMEText(html_body, "html"))
 
     try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
-            smtp.ehlo()
-            smtp.starttls()
-            smtp.login(settings.GMAIL_ADDRESS, settings.GMAIL_APP_PASSWORD)
-            smtp.sendmail(settings.GMAIL_ADDRESS, to, msg.as_string())
-
-        # Synthetic ID — Gmail SMTP doesn't return a message ID
-        message_id = f"gmail-{uuid.uuid4().hex[:12]}"
-        logger.info("Email sent to %s — MessageID=%s subject=%r", to, message_id, subject)
+        server = smtplib.SMTP("smtp.gmail.com", 587, timeout=15)
+        server.ehlo()
+        server.starttls()
+        server.ehlo()
+        server.login(gmail_addr, gmail_pass)
+        server.sendmail(gmail_addr, to, msg.as_string())
+        server.quit()
+        message_id = f"smtp-{uuid.uuid4().hex[:12]}"
+        logger.info("Email sent via SMTP to %s - MessageID=%s subject=%r", to, message_id, subject)
         return message_id
     except smtplib.SMTPAuthenticationError as exc:
         logger.error("Gmail SMTP auth failed: %s", exc)
         raise
-    except smtplib.SMTPException as exc:
+    except Exception as exc:
         logger.error("Gmail SMTP error sending to %s: %s", to, exc)
         raise
-    except Exception as exc:
-        logger.error("Failed to send email to %s: %s", to, exc)
-        raise
+
+
+def _send(to: str, subject: str, html_body: str, text_fallback: str = "") -> str:
+    """Send HTML email via SendGrid, with Gmail SMTP fallback."""
+    content = []
+    if text_fallback:
+        content.append({"type": "text/plain", "value": text_fallback})
+    content.append({"type": "text/html", "value": html_body})
+
+    payload: dict = {
+        "personalizations": [{"to": [{"email": to}]}],
+        "from": {
+            "email": settings.GMAIL_ADDRESS,
+            "name": settings.EMAIL_FROM_NAME,
+        },
+        "subject": subject,
+        "content": content,
+    }
+    if settings.REPLY_TO_EMAIL:
+        payload["reply_to"] = {"email": settings.REPLY_TO_EMAIL}
+
+    try:
+        resp = httpx.post(
+            SENDGRID_API_URL,
+            headers=_sendgrid_headers(),
+            json=payload,
+            timeout=15,
+        )
+        _raise_for_sendgrid_status(resp, to)
+        message_id = f"sg-{uuid.uuid4().hex[:12]}"
+        logger.info("Email sent to %s via SendGrid - MessageID=%s subject=%r", to, message_id, subject)
+        return message_id
+    except _SendGridRecipientError:
+        raise  # permanent recipient error - don't fallback
+    except Exception as sg_exc:
+        logger.warning("SendGrid failed for %s, falling back to SMTP: %s", to, sg_exc)
+
+        # -- Attempt 2: Gmail SMTP (fallback) --
+        try:
+            message_id = _send_smtp_internal(to, subject, html_body, text_fallback)
+            _notify_admin_failover("SendGrid", "Gmail SMTP", str(sg_exc))
+            return message_id
+        except Exception as smtp_exc:
+            logger.error("Both SendGrid and SMTP failed for %s: SG=%s SMTP=%s", to, sg_exc, smtp_exc)
+            raise RuntimeError(
+                f"All email providers failed for {to}: "
+                f"SendGrid={sg_exc}, SMTP={smtp_exc}"
+            )
 
 
 def _send_plain(to: str, subject: str, text_body: str) -> str:
-    """Send plain-text email (used for admin alerts)."""
-    from_header = f"{settings.EMAIL_FROM_NAME} <{settings.GMAIL_ADDRESS}>"
-
-    msg = MIMEMultipart()
-    msg["Subject"] = subject
-    msg["From"] = from_header
-    msg["To"] = to
+    """Send plain-text email via SendGrid, with SMTP fallback."""
+    payload: dict = {
+        "personalizations": [{"to": [{"email": to}]}],
+        "from": {
+            "email": settings.GMAIL_ADDRESS,
+            "name": settings.EMAIL_FROM_NAME,
+        },
+        "subject": subject,
+        "content": [{"type": "text/plain", "value": text_body}],
+    }
     if settings.REPLY_TO_EMAIL:
-        msg["Reply-To"] = settings.REPLY_TO_EMAIL
-    msg.attach(MIMEText(text_body, "plain"))
+        payload["reply_to"] = {"email": settings.REPLY_TO_EMAIL}
 
     try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
-            smtp.ehlo()
-            smtp.starttls()
-            smtp.login(settings.GMAIL_ADDRESS, settings.GMAIL_APP_PASSWORD)
-            smtp.sendmail(settings.GMAIL_ADDRESS, to, msg.as_string())
-        return f"gmail-{uuid.uuid4().hex[:12]}"
-    except Exception as exc:
-        logger.error("Failed to send plain email to %s: %s", to, exc)
-        raise
+        resp = httpx.post(
+            SENDGRID_API_URL,
+            headers=_sendgrid_headers(),
+            json=payload,
+            timeout=15,
+        )
+        _raise_for_sendgrid_status(resp, to)
+        return f"sg-{uuid.uuid4().hex[:12]}"
+    except Exception as sg_exc:
+        logger.warning("SendGrid plain email failed for %s, trying SMTP: %s", to, sg_exc)
+        try:
+            return _send_smtp_internal(to, subject, "", text_body)
+        except Exception as smtp_exc:
+            logger.error("Both providers failed for plain email to %s: %s / %s", to, sg_exc, smtp_exc)
+            raise
 
 
 # ── Email 1: HTML Summary ─────────────────────────────────────────────────────

@@ -18,7 +18,7 @@ _PATTERN = re.compile(
     r"(?P<folder_extension>\d+)/"
     r"\[(?P<user_name>[^\]]+)\]_"
     r"(?P<filename_extension>\d+)-"
-    r"(?P<phone_number>\d+)_"
+    r"(?P<phone_number>[+\d]+)_"
     r"(?P<timestamp>\d+)"
     r"\((?P<call_id>[^)]+)\)"
     r"\.(?P<file_extension>\w+)$"

@@ -13,8 +13,10 @@ from api.config import settings as app_settings
 from api.db.base import get_db
 from api.models.setting import Setting
 from api.models.recording_job import RecordingJob
+from api.models.user import User
 from api.rq_queue import enqueue_job
 from api.services.gcs import list_recent_recordings
+from api.services.matcher import match_user
 from api.services.parser import parse_recording_path
 
 router = APIRouter(dependencies=[Depends(get_current_admin)])
@@ -55,7 +57,7 @@ async def get_settings(db: AsyncSession = Depends(get_db)):
             "APP_URL": app_settings.APP_URL,
             "GCP_BUCKET_NAME": app_settings.GCP_BUCKET_NAME,
             "GCP_BUCKET_LOCATION": app_settings.GCP_BUCKET_LOCATION,
-            "ASSEMBLYAI_MODEL": app_settings.ASSEMBLYAI_MODEL,
+            "ASSEMBLYAI_MODELS": app_settings.ASSEMBLYAI_MODELS,
             "ASSEMBLYAI_SPEAKER_DIARIZATION": app_settings.ASSEMBLYAI_SPEAKER_DIARIZATION,
             "OPENAI_SUMMARY_MODEL": app_settings.OPENAI_SUMMARY_MODEL,
             "OPENAI_FALLBACK_MODELS": app_settings.OPENAI_FALLBACK_MODELS,
@@ -126,6 +128,85 @@ async def run_test_pipeline(body: TestPipelineRun, db: AsyncSession = Depends(ge
     enqueue_job(str(job.id))
 
     return {"job_id": str(job.id), "status": "queued", "recipient_email": app_settings.ADMIN_EMAIL}
+
+
+class ReprocessRequest(BaseModel):
+    gcs_object_name: str
+
+
+@router.post("/reprocess")
+async def reprocess_recording(body: ReprocessRequest, db: AsyncSession = Depends(get_db)):
+    """Reprocess a specific GCS recording through the full pipeline.
+
+    Unlike /test-pipeline/run, this endpoint:
+    - Requires the filename to be parseable
+    - Matches the recording to a real user and sends email to their address
+    - Returns 409 if a non-failed job already exists for this object
+    """
+    # Parse filename — hard fail if unparseable
+    parsed = parse_recording_path(body.gcs_object_name)
+    if not parsed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not parse recording path: {body.gcs_object_name}",
+        )
+
+    # Match to a real user
+    matched = await match_user(db, parsed)
+    if not matched:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No user matched for extension {parsed.folder_extension}",
+        )
+
+    # Check for an existing non-failed job for this object
+    existing = await db.execute(
+        select(RecordingJob).where(
+            RecordingJob.gcs_object_name == body.gcs_object_name,
+            RecordingJob.status.notin_(["failed", "email_failed"]),
+        )
+    )
+    existing_job = existing.scalar_one_or_none()
+    if existing_job:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job already exists with status={existing_job.status} id={existing_job.id}",
+        )
+
+    # Create and enqueue the job
+    job = RecordingJob(
+        gcs_bucket=app_settings.GCP_BUCKET_NAME,
+        gcs_object_name=body.gcs_object_name,
+        gcs_generation=f"reprocess-{uuid.uuid4().hex[:8]}",
+        status="queued",
+        created_at=datetime.utcnow(),
+        extracted_name=parsed.user_name,
+        folder_extension=parsed.folder_extension,
+        filename_extension=parsed.filename_extension,
+        phone_number=parsed.phone_number,
+        call_timestamp=parsed.timestamp,
+        call_id=parsed.call_id,
+        file_extension=parsed.file_extension,
+        matched_user_id=matched.id,
+        recipient_email=matched.email,
+    )
+
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+
+    enqueue_job(str(job.id))
+
+    return {
+        "job_id": str(job.id),
+        "status": "queued",
+        "recipient_email": matched.email,
+        "parsed": {
+            "user_name": parsed.user_name,
+            "folder_extension": parsed.folder_extension,
+            "phone_number": parsed.phone_number,
+        },
+    }
 
 
 @router.put("")

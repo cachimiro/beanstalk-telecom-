@@ -48,6 +48,8 @@ def _job_out(job: RecordingJob, user: Optional[User] = None) -> dict:
         "started_at": job.started_at.isoformat() if job.started_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
         "emailed_at": job.emailed_at.isoformat() if job.emailed_at else None,
+        "summary_html": job.summary_html,
+        "transcript_html": job.transcript_html,
     }
 
 
@@ -55,10 +57,14 @@ def _job_out(job: RecordingJob, user: Optional[User] = None) -> dict:
 async def list_jobs(
     status: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
+    user_id: Optional[str] = Query(default=None),
+    date_from: Optional[str] = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
+    from datetime import datetime as _dt
+
     q = select(RecordingJob).order_by(RecordingJob.created_at.desc())
 
     if status:
@@ -73,10 +79,42 @@ async def list_jobs(
                 RecordingJob.recipient_email.ilike(term),
             )
         )
+    if user_id:
+        try:
+            q = q.where(RecordingJob.matched_user_id == uuid.UUID(user_id))
+        except ValueError:
+            pass
+    if date_from:
+        try:
+            dt = _dt.fromisoformat(date_from.replace("Z", "+00:00")).replace(tzinfo=None)
+            q = q.where(RecordingJob.created_at >= dt)
+        except ValueError:
+            pass
 
     count_q = select(func.count()).select_from(RecordingJob)
     if status:
         count_q = count_q.where(RecordingJob.status == status)
+    if search:
+        term = f"%{search}%"
+        count_q = count_q.where(
+            or_(
+                RecordingJob.gcs_object_name.ilike(term),
+                RecordingJob.extracted_name.ilike(term),
+                RecordingJob.phone_number.ilike(term),
+                RecordingJob.recipient_email.ilike(term),
+            )
+        )
+    if user_id:
+        try:
+            count_q = count_q.where(RecordingJob.matched_user_id == uuid.UUID(user_id))
+        except ValueError:
+            pass
+    if date_from:
+        try:
+            dt = _dt.fromisoformat(date_from.replace("Z", "+00:00")).replace(tzinfo=None)
+            count_q = count_q.where(RecordingJob.created_at >= dt)
+        except ValueError:
+            pass
     total = (await db.execute(count_q)).scalar()
 
     q = q.offset((page - 1) * page_size).limit(page_size)

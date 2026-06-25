@@ -57,3 +57,30 @@ async def get_current_admin(
     if admin is None:
         raise credentials_exception
     return admin
+
+
+async def get_current_agent(
+    agent_token: Optional[str] = Cookie(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Not authenticated",
+    )
+    if not agent_token:
+        raise credentials_exception
+    try:
+        payload = jwt.decode(agent_token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+        user_id: str = payload.get("sub")
+        token_type: str = payload.get("type")
+        if user_id is None or token_type != "agent":
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+
+    from api.models.user import User
+    result = await db.execute(select(User).where(User.id == uuid.UUID(user_id)))
+    user = result.scalar_one_or_none()
+    if user is None or not user.active:
+        raise credentials_exception
+    return user

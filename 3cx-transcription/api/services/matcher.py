@@ -63,7 +63,14 @@ async def _find_by_extension(db: AsyncSession, extension: str) -> Optional[User]
 
 async def _find_by_name(db: AsyncSession, name: str) -> Optional[User]:
     normalised = _normalise(name)
-    result = await db.execute(select(User).where(User.active == True))
+    # Pre-filter in the DB using case-insensitive LIKE to avoid a full table
+    # scan, then apply accent-stripping comparison in Python on the small result.
+    result = await db.execute(
+        select(User).where(
+            User.active == True,
+            func.lower(User.full_name).like(f"%{name.lower()}%"),
+        )
+    )
     users = result.scalars().all()
     for user in users:
         if _normalise(user.full_name) == normalised:
