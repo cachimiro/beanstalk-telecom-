@@ -28,6 +28,7 @@ from api.models.user import User
 from api.models.user_speech_profile import UserSpeechProfile
 from api.services.gcs import download_recording, delete_temp_file
 from api.services.assemblyai import fetch_transcript, upload_audio, submit_transcription
+from api.services.glossary import get_company_glossary, build_boost_terms
 from api.services.openai_summary import (
     extract_customer_identity,
     _build_customer_label,
@@ -217,7 +218,12 @@ def process_recording_job(job_id: str):
         _log(session, job.id, "info", f"Downloaded {file_size} bytes from GCS")
         _set_status(session, job, "transcribing")
 
-        # ── Build word boost from agent name, company, and speech profile ──────
+        # ── Build word boost from the curated per-company glossary ─────────────
+        # NOTE: the harvested speech-profile vocabulary is deliberately NOT used
+        # here. It accumulated names/garbled tokens from PAST calls and leaked
+        # them into new transcripts (speech-profile contamination incident).
+        # The curated glossary holds only stable manufacturer/product terms, plus
+        # the agent's OWN name/company — the only person tokens safe to boost.
         word_boost: list[str] = []
         language_code_hint: str | None = None
         _agent_name_for_prompt = ""
@@ -228,19 +234,12 @@ def process_recording_job(job_id: str):
             if agent:
                 _agent_name_for_prompt = agent.full_name or ""
                 _agent_company_for_prompt = agent.company or ""
-                # Speech profile vocabulary — all stored terms (up to 50), newest first
-                profile = session.get(UserSpeechProfile, agent.id)
-                if profile:
-                    word_boost = list(profile.vocabulary or [])
-                # Name and company tokens as fallback when no profile yet
-                if not word_boost:
-                    for part in agent.full_name.split():
-                        if part.strip():
-                            word_boost.append(part.strip())
-                    if agent.company:
-                        for part in agent.company.split():
-                            if len(part.strip()) >= 4:
-                                word_boost.append(part.strip())
+                glossary = get_company_glossary(session, agent.company)
+                word_boost = build_boost_terms(
+                    agent_full_name=agent.full_name or "",
+                    agent_company=agent.company or "",
+                    glossary=glossary,
+                )
 
         # ── Language code: from speech profile typical_languages as primary hint ──
         if not language_code_hint and job.matched_user_id:
@@ -614,8 +613,10 @@ def continue_after_transcription(job_id: str, transcript_id: str):
             profile = session.get(UserSpeechProfile, job.matched_user_id)
             if profile:
                 agent_phrases = list(profile.common_phrases or [])          # all 30
-                agent_vocabulary = list(profile.vocabulary or [])            # all stored terms
                 agent_style = profile.speaking_style or ""
+            # Use the curated company glossary (NOT harvested vocabulary) so the
+            # speaker classifier is never primed with names from past calls.
+            agent_vocabulary = get_company_glossary(session, agent_company)
 
         metadata = {
             "extracted_user_name": job.extracted_name or "",
